@@ -35,6 +35,14 @@ pub struct Settings {
     pub hide_after_seconds: u32,
     /// The last dragged region in screen pixels (left, top, right, bottom), for "Repeat last region".
     pub last_region: Option<[i32; 4]>,
+    /// Recording: include the microphone.
+    pub record_mic: bool,
+    /// Recording: include what the PC plays (WASAPI loopback).
+    pub record_system_audio: bool,
+    /// Recording: draw the pointer into the video.
+    pub record_cursor: bool,
+    /// Recording: frames per second, 30 or 60.
+    pub record_fps: u32,
     /// Settings layout. A file without it is version 0.
     #[serde(default)]
     pub version: u32,
@@ -55,6 +63,10 @@ impl Default for Settings {
             favorites: Vec::new(),
             hide_after_seconds: 10,
             last_region: None,
+            record_mic: false,
+            record_system_audio: true,
+            record_cursor: true,
+            record_fps: 30,
             version: CURRENT_VERSION,
         }
     }

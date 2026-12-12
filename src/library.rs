@@ -31,6 +31,8 @@ use crate::{hook, import, media, save, share, startup};
 
 const WM_APP_THUMB: u32 = WM_APP + 30;
 const WM_APP_FULL: u32 = WM_APP + 31;
+/// Text read from a capture for Copy text. `lparam` is a `Box<Result<String, String>>`.
+const WM_APP_TEXT: u32 = WM_APP + 32;
 const TIMER_SNIP: usize = 1;
 const TIMER_TOAST: usize = 2;
 
@@ -76,6 +78,15 @@ enum Act {
     Show,
     Favorite,
     Delete,
+    /// Opens the editor (annotate, crop, redact).
+    Edit,
+    /// Reads the text in the capture and copies it.
+    CopyText,
+    /// Copies the original when an annotated export exists.
+    CopyOriginal,
+    Pin,
+    /// Two selected captures side by side or with a wipe.
+    Compare,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -84,6 +95,9 @@ enum Opt {
     LeftEdge,
     Startup,
     Import,
+    RecMic,
+    RecSys,
+    RecCursor,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -106,6 +120,7 @@ enum Hit {
     Minimap,
     Image,
     Toggle(Opt),
+    Fps(u32),
     Hide(u32),
     ChooseFolder,
     RestoreFolder,
@@ -289,6 +304,10 @@ fn scan(folders: &[PathBuf], screenshots: Option<&Path>, import_on: bool, limit:
             if name.ends_with(".part") || !(media::is_picture(&path) || media::is_video(&path)) {
                 continue;
             }
+            // Annotated exports belong to their original; they are reached through it, not listed twice.
+            if crate::editor::is_derived(&path) {
+                continue;
+            }
             let ours = import::is_kelvra_name(&name);
             let imported = !ours && is_shots && import_on && media::is_picture(&path);
             if !ours && !imported {
@@ -352,6 +371,8 @@ fn matches_query(name: &str, query: &str) -> bool {
 
 fn rebuild_visible(st: &mut State) {
     let favorites: HashSet<String> = crate::settings().favorites.into_iter().collect();
+    // Text found in the captures counts as a match too.
+    let by_text: HashSet<PathBuf> = if st.query.trim().is_empty() { HashSet::new() } else { crate::ocr::search(st.query.trim()) };
     st.visible = st
         .items
         .iter()
@@ -362,7 +383,7 @@ fn rebuild_visible(st: &mut State) {
             Filter::Videos => it.video,
             Filter::Favorites => favorites.contains(&it.path.display().to_string()),
         })
-        .filter(|(_, it)| matches_query(&it.name, &st.query))
+        .filter(|(_, it)| matches_query(&it.name, &st.query) || by_text.contains(&it.path))
         .map(|(i, _)| i)
         .collect();
     if let Some(c) = st.current {
@@ -414,7 +435,8 @@ fn load_thumbs(hwnd: HWND, paths: Vec<PathBuf>, max: u32) {
                     None => Decoded { gen, path, bgra: Vec::new(), width: 0, height: 0, full: (0, 0), duration },
                 }
             } else {
-                match media::decode(&path, media::Target::Fit(max, max * 4)) {
+                // An edited capture shows its annotated export.
+                match media::decode(&crate::editor::export_for(&path), media::Target::Fit(max, max * 4)) {
                     Some((bgra, width, height, full)) => Decoded { gen, path, bgra, width, height, full, duration: None },
                     None => Decoded { gen, path, bgra: Vec::new(), width: 0, height: 0, full: (0, 0), duration: None },
                 }
@@ -432,7 +454,7 @@ fn load_full(hwnd: HWND, path: PathBuf) {
         let decoded = if media::is_video(&path) {
             media::shell_thumbnail(&path, 1280).map(|(b, w, h)| (b, w, h, (w, h)))
         } else {
-            media::decode(&path, media::Target::Budget(FULL_BUDGET))
+            media::decode(&crate::editor::export_for(&path), media::Target::Budget(FULL_BUDGET))
         };
         if let Some((bgra, width, height, full)) = decoded {
             if FULL_GEN.load(Ordering::SeqCst) == gen {
@@ -772,10 +794,13 @@ fn rescan(select_newest: bool) {
         unsafe {
             let _ = InvalidateRect(Some(st.hwnd), None, false);
         }
-        (st.hwnd, todo, st.px(360) as u32)
+        let pictures: Vec<PathBuf> = st.items.iter().filter(|it| !it.video).map(|it| it.path.clone()).collect();
+        (st.hwnd, todo, st.px(360) as u32, pictures)
     });
-    if let Some((hwnd, todo, max)) = job {
+    if let Some((hwnd, todo, max, pictures)) = job {
         load_thumbs(hwnd, todo, max);
+        // Text search: read new captures in the background (already-read files are skipped).
+        crate::ocr::index_in_background(pictures);
     }
 }
 
@@ -969,15 +994,39 @@ fn paint_sidebar(st: &mut State, dc: HDC, area: RECT) {
     focus_ring(st, dc, r, Hit::Capture(Action::Region), st.px(8));
     st.hits.push((r, Hit::Capture(Action::Region)));
     y += st.px(48);
-    for (a, label) in [(Action::Fullscreen, "Full screen"), (Action::Window, "Active window"), (Action::RepeatRegion, "Repeat last region"), (Action::Delayed, "In 3 seconds")] {
+    let recording = crate::record::is_recording();
+    let rec_label = if recording { "Stop recording" } else { "Record screen" };
+    let entries: [(Option<&str>, Action, &str); 8] = [
+        (None, Action::Fullscreen, "Full screen"),
+        (None, Action::Window, "Active window"),
+        (None, Action::Freeform, "Freeform"),
+        (None, Action::RepeatRegion, "Repeat last region"),
+        (None, Action::Delayed, "In 3 seconds"),
+        (Some("Record"), Action::Record, rec_label),
+        (Some("Tools"), Action::ColorPicker, "Colour picker"),
+        (None, Action::Ruler, "Ruler"),
+    ];
+    for (heading, a, label) in entries {
+        if let Some(h) = heading {
+            y += st.px(10);
+            gdi::text(dc, h, rect(st.px(26), y, area.right - st.px(12), y + st.px(20)), gdi::TEXT_3, st.fonts.small_b, LEFT_LINE);
+            y += st.px(24);
+        }
         let r = rect(st.px(12), y, area.right - st.px(12), y + st.px(32));
+        if a == Action::Record && recording {
+            let d = st.px(8);
+            let cy = (r.top + r.bottom) / 2;
+            gdi::rounded(dc, rect(r.right - st.px(18), cy - d / 2, r.right - st.px(18) + d, cy + d / 2), gdi::STATUS_ERROR, gdi::STATUS_ERROR, d);
+        }
         let hit = Hit::Capture(a);
         if st.hover == Some(hit) {
             gdi::rounded(dc, r, gdi::BG_HOVER, gdi::BG_HOVER, st.px(6));
         }
         let tr = rect(r.left + st.px(14), r.top, r.right - st.px(10), r.bottom);
-        gdi::text(dc, label, tr, gdi::TEXT_2, st.fonts.body, LEFT_LINE);
-        if let Some(c) = bindings[a.index()].1 {
+        gdi::text(dc, label, tr, if a == Action::Record && recording { gdi::TEXT } else { gdi::TEXT_2 }, st.fonts.body, LEFT_LINE);
+        if a == Action::Record && recording {
+            // The dot already says it is live; no shortcut text beside it.
+        } else if let Some(c) = bindings[a.index()].1 {
             gdi::text(dc, &c.display(), tr, gdi::TEXT_3, st.fonts.mono, RIGHT_LINE);
         }
         focus_ring(st, dc, r, hit, st.px(6));
@@ -1008,9 +1057,12 @@ fn paint_sidebar(st: &mut State, dc: HDC, area: RECT) {
         y += st.px(40);
     }
 
-    // Where captures go, and whether saving works.
+    // Where captures go, and whether saving works. Left out when the window is too short for it.
     let bottom = area.bottom - st.px(20);
     let line = st.px(18);
+    if bottom - line * 3 < y + st.px(8) {
+        return;
+    }
     let save_err = crate::save_error();
     let label = if save_err.is_some() { "Saving failed" } else { "Saving to" };
     gdi::text(dc, label, rect(x, bottom - line * 3, area.right - st.px(12), bottom - line * 2), if save_err.is_some() { gdi::STATUS_ERROR } else { gdi::TEXT_3 }, st.fonts.small_b, LEFT_LINE);
@@ -1209,6 +1261,13 @@ fn paint_library(st: &mut State, dc: HDC, main: RECT) {
         gdi::text(dc, &format!("{count} selected"), rect(bar.left + st.px(16), bar.top, bar.left + st.px(140), bar.bottom), gdi::TEXT, st.fonts.body_b, LEFT_LINE);
         let mut x = bar.left + st.px(140);
         let by = ry;
+        let pictures = st.targets().iter().filter(|p| media::is_picture(p)).count();
+        if count == 2 && pictures == 2 {
+            x += button(st, dc, x, by, "Compare", Hit::Act(Act::Compare), Kind::Secondary, false) + st.px(4);
+        }
+        if count == 1 && pictures == 1 {
+            x += button(st, dc, x, by, "Edit", Hit::Act(Act::Edit), Kind::Ghost, false) + st.px(4);
+        }
         if count == 1 {
             x += button(st, dc, x, by, "Copy image", Hit::Act(Act::CopyImage), Kind::Ghost, false) + st.px(4);
         }
@@ -1411,7 +1470,7 @@ fn paint_viewer(st: &mut State, dc: HDC, client: RECT) {
         }
         if video {
             let by = view.bottom - st.px(56);
-            let label = "Play in your video app";
+            let label = "Play";
             let bw = button_w(st, dc, label, Kind::Primary);
             button(st, dc, (view.left + view.right) / 2 - bw / 2, by, label, Hit::Act(Act::Open), Kind::Primary, false);
         }
@@ -1424,6 +1483,11 @@ fn paint_viewer(st: &mut State, dc: HDC, client: RECT) {
     let mut x = st.px(12);
     x += button(st, dc, x, y, "Back", Hit::Back, Kind::Ghost, false) + st.px(4);
     x += button(st, dc, x, y, if st.rail { "Hide thumbnails" } else { "Thumbnails" }, Hit::Rail, Kind::Ghost, false) + st.px(12);
+    if !video {
+        x += button(st, dc, x, y, "Edit", Hit::Act(Act::Edit), Kind::Primary, false) + st.px(4);
+        x += button(st, dc, x, y, "Copy text", Hit::Act(Act::CopyText), Kind::Ghost, false) + st.px(4);
+        x += button(st, dc, x, y, "Pin", Hit::Act(Act::Pin), Kind::Ghost, false) + st.px(12);
+    }
     let mut meta: Vec<String> = Vec::new();
     if let Some((w, h)) = size {
         meta.push(format!("{w} x {h}"));
@@ -1441,7 +1505,11 @@ fn paint_viewer(st: &mut State, dc: HDC, client: RECT) {
     bright -= button(st, dc, bright, by, if fav { "Unfavorite" } else { "Favorite" }, Hit::Act(Act::Favorite), Kind::Ghost, true) + st.px(4);
     bright -= button(st, dc, bright, by, "Show in folder", Hit::Act(Act::Show), Kind::Ghost, true) + st.px(4);
     bright -= button(st, dc, bright, by, "Copy path", Hit::Act(Act::CopyPath), Kind::Ghost, true) + st.px(4);
-    bright -= button(st, dc, bright, by, "Copy file", Hit::Act(Act::CopyFile), Kind::Ghost, true) + st.px(12);
+    bright -= button(st, dc, bright, by, "Copy file", Hit::Act(Act::CopyFile), Kind::Ghost, true) + st.px(4);
+    if !video && crate::editor::export_for(&path) != path {
+        bright -= button(st, dc, bright, by, "Copy original", Hit::Act(Act::CopyOriginal), Kind::Ghost, true) + st.px(4);
+    }
+    bright -= st.px(8);
     let name_r = rect(st.px(20), body_bottom, bright, client.bottom);
     if name_r.right - name_r.left > st.px(80) {
         gdi::text(dc, &name, rect(name_r.left, body_bottom + st.px(8), name_r.right, body_bottom + bb / 2 + st.px(2)), gdi::TEXT, st.fonts.body_b, LEFT_LINE);
@@ -1653,6 +1721,19 @@ fn paint_settings(st: &mut State, dc: HDC, main: RECT) {
     paragraph(st, dc, &mut y, "New screenshots go here. Existing ones stay where they are and stay in the Library. If the folder becomes unavailable, KELVRA stops and asks; it never saves somewhere else on its own.");
     toggle_row(st, dc, &mut y, Opt::Import, "Import Windows screenshots into Capture", "Shows screenshots Windows saves itself on the stack and in the Library. The Windows file is kept as it is.", s.import_windows_screenshots);
 
+    // Recording.
+    section(st, dc, &mut y, "Recording");
+    toggle_row(st, dc, &mut y, Opt::RecSys, "Record system sound", "What the PC plays: video calls, browser tabs, apps.", s.record_system_audio);
+    toggle_row(st, dc, &mut y, Opt::RecMic, "Record the microphone", "Mixed with system sound into one track. Can be muted while recording.", s.record_mic);
+    toggle_row(st, dc, &mut y, Opt::RecCursor, "Show the pointer", "Draws the mouse pointer into the video.", s.record_cursor);
+    gdi::text(dc, "Frame rate", rect(left, y + st.px(6), right, y + st.px(28)), gdi::TEXT, st.fonts.body, LEFT_LINE);
+    let mut cx = left;
+    for (fps, label) in [(30u32, "30 fps"), (60, "60 fps")] {
+        cx += chip(st, dc, cx, y + st.px(34), label, Hit::Fps(fps), s.record_fps == fps) + st.px(8);
+    }
+    y += st.px(78);
+    paragraph(st, dc, &mut y, "Recordings are saved as MP4 in the screenshot save location. Open one in the Library to play it, trim it, save a frame or export a GIF.");
+
     // System.
     section(st, dc, &mut y, "System");
     toggle_row(st, dc, &mut y, Opt::Startup, "Start Capture when I sign in", if startup_on { "On: shortcuts are registered at sign-in." } else { "Off: shortcuts work only after you open KELVRA Capture." }, startup_on);
@@ -1763,14 +1844,55 @@ fn run_act(hwnd: HWND, act: Act) {
         return toast("Select a capture first.");
     }
     let n = paths.len();
+    // Copies and drags use the annotated export when there is one.
+    let exports: Vec<PathBuf> = paths.iter().map(|p| crate::editor::export_for(p)).collect();
     let result: Result<Option<String>, String> = match act {
         Act::Open => {
-            share::open(&paths[0]);
+            if media::is_video(&paths[0]) {
+                crate::player::open(&paths[0]);
+            } else {
+                share::open(&exports[0]);
+            }
             Ok(None)
         }
-        Act::CopyImage => copy_image(hwnd, &paths[0], false).map(Some),
-        Act::CopySmaller => copy_image(hwnd, &paths[0], true).map(Some),
-        Act::CopyFile => share::copy_files(&paths).map(|_| Some(if n == 1 { "File copied. Paste it into an upload box, chat or folder.".into() } else { format!("{n} files copied.") })),
+        Act::Edit => {
+            crate::editor::open(&paths[0]);
+            Ok(None)
+        }
+        Act::Pin => {
+            crate::tools::pin(&exports[0]);
+            Ok(None)
+        }
+        Act::Compare => {
+            if paths.len() == 2 {
+                crate::tools::compare(&exports[0], &exports[1]);
+                Ok(None)
+            } else {
+                Err("Select two screenshots to compare.".into())
+            }
+        }
+        Act::CopyText => {
+            let path = exports[0].clone();
+            if let Some(text) = crate::ocr::cached_text(&path).filter(|t| !t.trim().is_empty()) {
+                share::copy_text(hwnd, &text).map(|_| Some("Text copied.".into()))
+            } else {
+                let target = hwnd.0 as isize;
+                let _ = std::thread::Builder::new().name("kelvra-capture-copy-text".into()).spawn(move || {
+                    let result = crate::ocr::recognize_file(&path).map(|lines| crate::ocr::text_of(&lines));
+                    let boxed = Box::into_raw(Box::new(result));
+                    unsafe {
+                        if PostMessageW(Some(HWND(target as *mut _)), WM_APP_TEXT, WPARAM(0), LPARAM(boxed as isize)).is_err() {
+                            drop(Box::from_raw(boxed));
+                        }
+                    }
+                });
+                Ok(Some("Reading the text".into()))
+            }
+        }
+        Act::CopyImage => copy_image(hwnd, &exports[0], false).map(Some),
+        Act::CopyOriginal => copy_image(hwnd, &paths[0], false).map(|m| Some(format!("Original {}", m.to_lowercase()))),
+        Act::CopySmaller => copy_image(hwnd, &exports[0], true).map(Some),
+        Act::CopyFile => share::copy_files(&exports).map(|_| Some(if n == 1 { "File copied. Paste it into an upload box, chat or folder.".into() } else { format!("{n} files copied.") })),
         Act::CopyPath => {
             let text = paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\r\n");
             share::copy_text(hwnd, &text).map(|_| Some(if n == 1 { "Path copied.".into() } else { format!("{n} paths copied.") }))
@@ -1821,7 +1943,12 @@ fn delete_confirmed() {
     for p in &paths {
         if let Err(e) = std::fs::remove_file(p) {
             failed.push(format!("{}: {e}", p.display()));
+            continue;
         }
+        // The edits and the annotated export go with the capture.
+        let _ = std::fs::remove_file(crate::editor::annotated_path(p));
+        let _ = std::fs::remove_file(crate::editor::project_path(p));
+        crate::ocr::forget(p);
     }
     with_state(|st| {
         for p in &paths {
@@ -1916,6 +2043,10 @@ fn activate(hwnd: HWND, hit: Hit) {
                 rescan(false);
             }
         }
+        // The picker and ruler close when they lose focus, so the window stays where it is for them.
+        Hit::Capture(a @ (Action::ColorPicker | Action::Ruler)) => crate::run_action(HWND(crate::HOST.load(Ordering::Relaxed) as *mut _), a),
+        // Stopping a recording needs no new capture.
+        Hit::Capture(Action::Record) if crate::record::is_recording() => crate::record::stop(),
         Hit::Capture(a) => begin_capture(hwnd, a),
         Hit::OpenFolder => {
             if let Some(dir) = with_state(|st| st.save_folder.clone()) {
@@ -1977,6 +2108,9 @@ fn activate(hwnd: HWND, hit: Hit) {
             Opt::AutoCopy => crate::update_settings(|s| s.copy_after_capture = !s.copy_after_capture),
             Opt::LeftEdge => crate::update_settings(|s| s.thumbnails_right = !s.thumbnails_right),
             Opt::Import => crate::update_settings(|s| s.import_windows_screenshots = !s.import_windows_screenshots),
+            Opt::RecMic => crate::update_settings(|s| s.record_mic = !s.record_mic),
+            Opt::RecSys => crate::update_settings(|s| s.record_system_audio = !s.record_system_audio),
+            Opt::RecCursor => crate::update_settings(|s| s.record_cursor = !s.record_cursor),
             Opt::Startup => {
                 if let Err(e) = startup::set(!startup::enabled()) {
                     toast(e);
@@ -1984,6 +2118,7 @@ fn activate(hwnd: HWND, hit: Hit) {
             }
         },
         Hit::Hide(secs) => crate::update_settings(|s| s.hide_after_seconds = secs),
+        Hit::Fps(fps) => crate::update_settings(|s| s.record_fps = fps),
         Hit::ChooseFolder => {
             let start = crate::folder(&crate::settings());
             if let Some(dir) = save::pick_folder(hwnd, &start) {
@@ -2391,6 +2526,18 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             return LRESULT(0);
         }
+        WM_APP_TEXT => {
+            let result = Box::from_raw(lp.0 as *mut Result<String, String>);
+            match *result {
+                Ok(text) if text.trim().is_empty() => toast("No text was found in this capture."),
+                Ok(text) => match share::copy_text(hwnd, &text) {
+                    Ok(()) => toast(format!("Text copied: {} lines.", text.lines().count())),
+                    Err(e) => toast(e),
+                },
+                Err(e) => toast(e),
+            }
+            return LRESULT(0);
+        }
         WM_APP_FULL => {
             let d = Box::from_raw(lp.0 as *mut Decoded);
             if d.gen == FULL_GEN.load(Ordering::SeqCst) {
@@ -2483,6 +2630,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             .flatten();
             if let Some(paths) = drag {
                 let _ = ReleaseCapture();
+                let paths: Vec<PathBuf> = paths.iter().map(|p| crate::editor::export_for(p)).collect();
                 if let Err(e) = share::drag(hwnd, &paths) {
                     toast(e);
                 }
@@ -2630,7 +2778,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     let action = with_state(|st| st.pending_action.take()).flatten().unwrap_or(Action::Region);
                     crate::run_action(host, action);
                     // Region captures finish later; the others are done now.
-                    if !crate::overlay::is_open() && action != Action::Delayed {
+                    // Region, freeform and recording bring the window back themselves when they end.
+                    if !crate::overlay::is_open() && !matches!(action, Action::Delayed | Action::Record | Action::Freeform) {
                         capture_finished();
                     }
                 }

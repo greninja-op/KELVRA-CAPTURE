@@ -96,7 +96,20 @@ pub fn bgra_to_rgba(bgra: &[u8]) -> Vec<u8> {
 }
 
 pub fn encode_png(bgra: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
-    let rgba = bgra_to_rgba(bgra);
+    encode_png_alpha(bgra, width, height, false)
+}
+
+/// As `encode_png`; with `keep_alpha` the alpha channel is written as it is instead of forced opaque.
+pub fn encode_png_alpha(bgra: &[u8], width: u32, height: u32, keep_alpha: bool) -> Result<Vec<u8>, String> {
+    let rgba = if keep_alpha {
+        let mut out = bgra.to_vec();
+        for px in out.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+        out
+    } else {
+        bgra_to_rgba(bgra)
+    };
     let img = image::RgbaImage::from_raw(width, height, rgba).ok_or("The capture has an unexpected size.")?;
     let mut png = Vec::new();
     img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)

@@ -13,10 +13,26 @@ pub enum Action {
     CaptureMenu,
     ShowTray,
     OpenLibrary,
+    Freeform,
+    Record,
+    ColorPicker,
+    Ruler,
 }
 
-pub const ACTIONS: [Action; 8] =
-    [Action::Region, Action::Fullscreen, Action::Window, Action::RepeatRegion, Action::Delayed, Action::CaptureMenu, Action::ShowTray, Action::OpenLibrary];
+pub const ACTIONS: [Action; 12] = [
+    Action::Region,
+    Action::Fullscreen,
+    Action::Window,
+    Action::Freeform,
+    Action::RepeatRegion,
+    Action::Delayed,
+    Action::Record,
+    Action::ColorPicker,
+    Action::Ruler,
+    Action::CaptureMenu,
+    Action::ShowTray,
+    Action::OpenLibrary,
+];
 
 impl Action {
     pub fn id(self) -> &'static str {
@@ -29,6 +45,10 @@ impl Action {
             Action::CaptureMenu => "capture_menu",
             Action::ShowTray => "show_tray",
             Action::OpenLibrary => "open_library",
+            Action::Freeform => "freeform",
+            Action::Record => "record",
+            Action::ColorPicker => "color_picker",
+            Action::Ruler => "ruler",
         }
     }
 
@@ -42,6 +62,10 @@ impl Action {
             Action::CaptureMenu => "Open the capture menu",
             Action::ShowTray => "Show recent captures",
             Action::OpenLibrary => "Open the Library",
+            Action::Freeform => "Capture a freeform shape",
+            Action::Record => "Start or stop recording",
+            Action::ColorPicker => "Pick a colour on screen",
+            Action::Ruler => "Measure on screen",
         }
     }
 

@@ -148,6 +148,8 @@ pub struct Stitcher {
     last: Option<Shot>,
     /// Rows at the top and bottom that do not move with the page (fixed header and footer), found on the first scroll.
     fixed: Option<(usize, usize)>,
+    /// Rows of the body where a newly revealed band was joined on, in order.
+    seams: Vec<usize>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -161,7 +163,17 @@ pub enum Step {
 
 impl Stitcher {
     pub fn new(width: usize, height: usize) -> Stitcher {
-        Stitcher { width, height, body: Vec::new(), footer: Vec::new(), last: None, fixed: None }
+        Stitcher { width, height, body: Vec::new(), footer: Vec::new(), last: None, fixed: None, seams: Vec::new() }
+    }
+
+    /// The rows of the finished image where pieces were joined: one per added band, plus the top of a fixed footer
+    /// (it is taken from the first screenful and joined at the very end). Positions are final image rows.
+    pub fn seams(&self) -> Vec<usize> {
+        let mut out = self.seams.clone();
+        if !self.footer.is_empty() {
+            out.push(self.body.len() / (self.width * 4));
+        }
+        out
     }
 
     pub fn rows(&self) -> usize {
@@ -200,6 +212,7 @@ impl Stitcher {
         }
         let start = (h - b - d) * row;
         let end = (h - b) * row;
+        self.seams.push(self.body.len() / row);
         self.body.extend_from_slice(&next.px[start..end]);
         self.last = Some(next);
         Step::Added(d)
@@ -256,7 +269,14 @@ fn settle(r: RECT, before: Option<&[u8]>, limit: Duration) -> Option<Vec<u8>> {
 }
 
 /// Captures the full height of the page in `area` of `window`. `scale` is the display scale (1.25 at 125 percent).
+#[allow(dead_code)]
 pub fn run(window: HWND, area: RECT, scale: f64) -> Result<Snip, String> {
+    run_with_seams(window, area, scale).map(|(snip, _)| snip)
+}
+
+/// As `run`, and also returns the rows of the image where screenfuls were joined (see `Stitcher::seams`), so the
+/// result can be reviewed before it is saved.
+pub fn run_with_seams(window: HWND, area: RECT, scale: f64) -> Result<(Snip, Vec<u32>), String> {
     let mut saved = POINT::default();
     unsafe {
         let _ = GetCursorPos(&mut saved);
@@ -317,11 +337,12 @@ pub fn run(window: HWND, area: RECT, scale: f64) -> Result<Snip, String> {
     unsafe {
         let _ = SetCursorPos(saved.x, saved.y);
     }
+    let seams = stitch.seams().into_iter().map(|s| s as u32).collect();
     let (bgra, width, height) = stitch.finish();
     if ended_by != "end of page" {
         crate::notify_later(format!("Scrolling capture stopped ({ended_by}). The part captured so far was saved."));
     }
-    Ok(Snip { bgra, width: width as u32, height: height as u32 })
+    Ok((Snip { bgra, width: width as u32, height: height as u32, alpha: false }, seams))
 }
 
 #[cfg(test)]
@@ -391,6 +412,41 @@ mod tests {
         assert_eq!(s.add(with_button(36)), Step::Added(36));
         assert_eq!(s.add(with_button(72)), Step::Added(36));
         assert_eq!(s.finish().2, 72 + h);
+    }
+
+    #[test]
+    fn seams_are_reported_where_each_band_was_joined() {
+        let (w, h, total) = (4, 50, 180);
+        let full = page(total, w);
+        let mut s = Stitcher::new(w, h);
+        s.add(view(&full, w, 0, h));
+        assert!(s.seams().is_empty());
+        for top in [30, 60, 90, 130, 130] {
+            s.add(view(&full, w, top, h));
+        }
+        assert_eq!(s.seams(), vec![50, 80, 110, 140]);
+        let (px, _, rows) = s.finish();
+        assert_eq!(rows, total);
+        // Each seam row is the first row of a joined band: the page row with the same index.
+        for seam in [50usize, 80, 110, 140] {
+            assert_eq!(&px[seam * w * 4..seam * w * 4 + 4], &full[seam * w * 4..seam * w * 4 + 4]);
+        }
+    }
+
+    #[test]
+    fn the_fixed_footer_counts_as_a_seam_at_its_final_row() {
+        let (w, h) = (4, 40);
+        let body = page(120, w);
+        let header: Vec<u8> = [250u8, 1, 1, 255].repeat(w * 5);
+        let footer: Vec<u8> = [1u8, 250, 1, 255].repeat(w * 3);
+        let screen = |top: usize| [header.clone(), view(&body, w, top, h - 8), footer.clone()].concat();
+        let mut s = Stitcher::new(w, h);
+        s.add(screen(0));
+        s.add(screen(20));
+        s.add(screen(40));
+        // 37 rows of the first screenful (header and body), two bands of 20, then the 3 footer rows at row 77.
+        assert_eq!(s.seams(), vec![37, 57, 77]);
+        assert_eq!(s.finish().2, 80);
     }
 
     #[test]

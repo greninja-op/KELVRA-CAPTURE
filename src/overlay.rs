@@ -27,6 +27,9 @@ pub struct Snip {
     pub bgra: Vec<u8>,
     pub width: u32,
     pub height: u32,
+    /// Keep the alpha channel when saving (freeform captures are transparent outside the drawn shape). Screen
+    /// captures leave it false: their alpha byte is undefined and is saved as opaque.
+    pub alpha: bool,
 }
 
 /// The window and the screen rectangle (its page area in a browser) a scrolling capture runs on.
@@ -238,7 +241,7 @@ fn crop(frame: &Frame, r: RECT) -> Option<Snip> {
         return None;
     }
     let bgra = geometry::crop_rgba(&frame.bgra, frame.width, frame.height, clipped)?;
-    Some(Snip { bgra, width: clipped.w, height: clipped.h })
+    Some(Snip { bgra, width: clipped.w, height: clipped.h, alpha: false })
 }
 
 /// Crops a screen rectangle out of a frame taken by `screen::capture`. Used by Win+PrtScn.

@@ -30,6 +30,17 @@ mod share;
 mod startup;
 mod target;
 mod thumbs;
+#[allow(dead_code)]
+mod ui;
+mod editor;
+mod editor_ops;
+#[allow(dead_code)]
+mod ocr;
+mod player;
+mod record;
+mod tools;
+#[allow(dead_code)]
+mod video;
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -54,6 +65,8 @@ const WM_APP_SHOW_STACK: u32 = WM_APP + 11;
 const WM_APP_NOTIFY: u32 = WM_APP + 12;
 /// Sent by a second copy started without arguments (the Start Menu shortcut): open the main window.
 const WM_APP_OPEN: u32 = WM_APP + 13;
+/// A scrolling capture is stitched. `lparam` is a `Box<(overlay::Snip, Vec<u32>)>` (image and seam rows).
+const WM_APP_SCROLL_REVIEW: u32 = WM_APP + 14;
 
 const TIMER_DELAYED: usize = 7;
 
@@ -228,18 +241,25 @@ fn start_scroll(target: overlay::ScrollTarget) {
     let _ = std::thread::Builder::new().name("kelvra-capture-scroll".into()).spawn(move || {
         // Let the overlay disappear from the screen before the first copy.
         std::thread::sleep(std::time::Duration::from_millis(250));
-        let result = scroll::run(HWND(target.hwnd as *mut _), target.area, target.scale);
-        let snip = match result {
-            Ok(s) => Some(s),
+        let result = scroll::run_with_seams(HWND(target.hwnd as *mut _), target.area, target.scale);
+        match result {
+            // The stitched page opens in the seam review first; Save there posts it as a snip.
+            Ok(pair) => {
+                let boxed = Box::into_raw(Box::new(pair));
+                unsafe {
+                    if PostMessageW(Some(HWND(host as *mut _)), WM_APP_SCROLL_REVIEW, WPARAM(0), LPARAM(boxed as isize)).is_err() {
+                        drop(Box::from_raw(boxed));
+                    }
+                }
+            }
             Err(e) => {
                 notify_later(e);
-                None
-            }
-        };
-        let boxed = Box::into_raw(Box::new(snip));
-        unsafe {
-            if PostMessageW(Some(HWND(host as *mut _)), overlay::WM_APP_SNIP_DONE, WPARAM(0), LPARAM(boxed as isize)).is_err() {
-                drop(Box::from_raw(boxed));
+                let boxed = Box::into_raw(Box::new(None::<overlay::Snip>));
+                unsafe {
+                    if PostMessageW(Some(HWND(host as *mut _)), overlay::WM_APP_SNIP_DONE, WPARAM(0), LPARAM(boxed as isize)).is_err() {
+                        drop(Box::from_raw(boxed));
+                    }
+                }
             }
         }
     });
@@ -295,6 +315,115 @@ fn run_action(hwnd: HWND, action: Action) {
             }
         }
         Action::OpenLibrary => library::open(),
+        Action::Freeform => {
+            if !overlay::is_open() {
+                tools::freeform(hwnd);
+            }
+        }
+        Action::Record => {
+            if record::is_recording() {
+                record::stop();
+            } else {
+                record::choose_and_start(hwnd, record_options(&settings()));
+            }
+        }
+        Action::ColorPicker => tools::color_picker(),
+        Action::Ruler => tools::ruler(),
+    }
+}
+
+unsafe extern "system" fn self_test_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+/// Runs a 3 s recording of the primary display into `folder` and checks it. Returns "OK ..." or the problem.
+fn self_test_record(folder: &std::path::Path) -> String {
+    unsafe {
+        let instance = GetModuleHandleW(None).unwrap_or_default();
+        let class = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(self_test_proc),
+            hInstance: instance.into(),
+            lpszClassName: w!("KelvraCaptureSelfTest"),
+            ..Default::default()
+        };
+        RegisterClassExW(&class);
+        let Ok(host) = CreateWindowExW(WINDOW_EX_STYLE::default(), w!("KelvraCaptureSelfTest"), w!(""), WS_POPUP, 0, 0, 0, 0, None, None, Some(instance.into()), None) else {
+            return "FAIL no host window".into();
+        };
+        let display = RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) };
+        let opts = record::Options { mic: false, system_audio: true, cursor: true, fps: 30, folder: folder.to_path_buf() };
+        if let Err(e) = record::start(host, record::Area::Display(display), opts, false) {
+            return format!("FAIL start: {e}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(3000));
+        record::stop();
+        // Wait for the worker's result.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut msg = MSG::default();
+        while std::time::Instant::now() < deadline {
+            while PeekMessageW(&mut msg, Some(host), 0, 0, PM_REMOVE).as_bool() {
+                if msg.message == record::WM_APP_RECORD_DONE {
+                    let result = *Box::from_raw(msg.lParam.0 as *mut Result<PathBuf, String>);
+                    return match result {
+                        Ok(path) => {
+                            let info = video::info(&path);
+                            let frame = video::frame_at(&path, 1.0);
+                            let text = match (&info, &frame) {
+                                (Ok(i), Ok((px, w, h))) => {
+                                    let lit = px.chunks_exact(4).filter(|p| p[0] as u32 + p[1] as u32 + p[2] as u32 > 30).count();
+                                    let ok = i.duration > 2.3 && i.duration < 3.8 && *w == i.width && lit > 0;
+                                    format!(
+                                        "{} duration {:.2}s size {}x{} audio {} frame {}x{} lit {:.1}% screen {}x{}",
+                                        if ok { "OK" } else { "FAIL" },
+                                        i.duration,
+                                        i.width,
+                                        i.height,
+                                        i.has_audio,
+                                        w,
+                                        h,
+                                        lit as f64 * 100.0 / (*w as f64 * *h as f64),
+                                        display.right,
+                                        display.bottom
+                                    )
+                                }
+                                (Err(e), _) | (_, Err(e)) => format!("FAIL read: {e}"),
+                            };
+                            // The recording shows the user's screen: never keep it.
+                            let _ = std::fs::remove_file(&path);
+                            text
+                        }
+                        Err(e) => format!("FAIL record: {e}"),
+                    };
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        "FAIL no result in 30 s".into()
+    }
+}
+
+fn record_options(s: &Settings) -> record::Options {
+    record::Options { mic: s.record_mic, system_audio: s.record_system_audio, cursor: s.record_cursor, fps: s.record_fps, folder: folder(s) }
+}
+
+/// A recording finished: show its first frame on the stack and refresh the Library.
+fn recording_done(result: Result<PathBuf, String>) {
+    library::capture_finished();
+    match result {
+        Ok(path) => {
+            let s = settings();
+            match video::frame_at(&path, 0.0) {
+                Ok((px, w, h)) => {
+                    if let Err(e) = thumbs::push(path.clone(), &px, w, h, s.thumbnails_right) {
+                        notify("Recording saved", &e);
+                    }
+                }
+                Err(_) => notify("Recording saved", &path.display().to_string()),
+            }
+            library::refresh(true);
+        }
+        Err(e) => notify("The recording was not saved", &e),
     }
 }
 
@@ -304,7 +433,7 @@ fn snip_done(snip: Option<overlay::Snip>, source: Source) {
     let Some(snip) = snip else { return };
     let s = settings();
     let dir = folder(&s);
-    let png = match save::encode_png(&snip.bgra, snip.width, snip.height) {
+    let png = match save::encode_png_alpha(&snip.bgra, snip.width, snip.height, snip.alpha) {
         Ok(p) => p,
         Err(e) => return notify("The capture was not saved", &e),
     };
@@ -369,7 +498,7 @@ fn update_settings(change: impl FnOnce(&mut Settings)) {
 fn show_menu(hwnd: HWND) {
     let startup_on = startup::enabled();
     let bindings = keys::effective(&settings().bindings);
-    let menu_actions = [Action::Region, Action::Fullscreen, Action::Window, Action::RepeatRegion, Action::Delayed, Action::ShowTray];
+    let menu_actions = [Action::Region, Action::Fullscreen, Action::Window, Action::Freeform, Action::RepeatRegion, Action::Delayed, Action::Record, Action::ColorPicker, Action::Ruler, Action::ShowTray];
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
         let _ = AppendMenuW(m, MF_STRING | MF_DEFAULT, ID_OPEN_APP, w!("Open KELVRA Capture"));
@@ -459,6 +588,21 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             library::open();
             return LRESULT(0);
         }
+        WM_APP_SCROLL_REVIEW => {
+            let pair = Box::from_raw(lp.0 as *mut (overlay::Snip, Vec<u32>));
+            let (snip, seams) = *pair;
+            tools::review_scroll(hwnd, snip, seams);
+            return LRESULT(0);
+        }
+        record::WM_APP_RECORD_DONE => {
+            let result = Box::from_raw(lp.0 as *mut Result<PathBuf, String>);
+            recording_done(*result);
+            return LRESULT(0);
+        }
+        record::WM_APP_RECORD_STATE => {
+            library::refresh(false);
+            return LRESULT(0);
+        }
         WM_APP_SHOW_STACK => {
             run_action(hwnd, Action::ShowTray);
             return LRESULT(0);
@@ -507,6 +651,18 @@ fn main() {
     // Test mode: --render-library <folder> <out.png> <width> <height> <grid|list|viewer> [scroll]. Renders the window
     // off screen with that folder as the only Library folder. No shortcuts, tray icon or settings changes.
     let args: Vec<String> = std::env::args().collect();
+    // Test mode: --self-test-record <folder> <report.txt>. Records the primary display for 3 s (system sound on, no
+    // controls, nothing shown), checks the MP4 with the video reader, writes a report, and deletes the recording.
+    if let Some(i) = args.iter().position(|a| a == "--self-test-record") {
+        let folder = PathBuf::from(args.get(i + 1).cloned().unwrap_or_default());
+        let report = PathBuf::from(args.get(i + 2).cloned().unwrap_or_default());
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+        let text = self_test_record(&folder);
+        let _ = std::fs::write(&report, &text);
+        std::process::exit(if text.starts_with("OK") { 0 } else { 1 });
+    }
     if let Some(i) = args.iter().position(|a| a == "--render-library") {
         let get = |k: usize| args.get(i + k).cloned().unwrap_or_default();
         unsafe {
