@@ -1,0 +1,3 @@
+target/
+# Screenshots written by the live tests; they can contain whatever was on screen.
+tests/out/
